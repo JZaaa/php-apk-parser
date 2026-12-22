@@ -2,6 +2,7 @@
 
 namespace ApkParser;
 
+use ApkParser\Exceptions\ApkException;
 use ApkParser\Exceptions\XmlParserException;
 
 /**
@@ -36,7 +37,16 @@ class XmlParser
     private $bytes = array();
     private $ready = false;
     private $isUTF8 = false;
-    private $nsNum = 0;
+    private ?int $stringPoolEnd = null;
+    private ?int $stringCount = null;
+    private array $rootReferences = [];
+
+    public function getRootAttributeReference(string $name): ?string
+    {
+        $this->decompress();
+        return $this->rootReferences[$name] ?? null;
+    }
+
     /**
      * Store the SimpleXmlElement object
      * @var \SimpleXmlElement
@@ -98,29 +108,46 @@ class XmlParser
      */
     public function decompress()
     {
+        if ($this->ready) {
+            return;
+        }
+        if (count($this->bytes) < 8 || $this->littleEndianShort($this->bytes, 0) !== self::RES_XML_TYPE) {
+            throw new ApkException('无法识别 Android 二进制 XML');
+        }
         $headerSize = $this->littleEndianShort($this->bytes, 1 * 2);
         $dataSize = $this->littleEndianWord($this->bytes, 2 * 2);
 
+        if ($headerSize < 8 || $dataSize !== count($this->bytes) || $headerSize >= $dataSize) {
+            throw new ApkException('二进制 XML 文件长度无效');
+        }
         $off = $headerSize;
         $resIdsOffset = -1;
         $resIdsCount = 0;
 
 
-        while ($off < ($dataSize - 8)) {
+        while ($off + 8 <= $dataSize) {
             $chunkType = $this->littleEndianShort($this->bytes, $off + 0 * 2);
             $chunkHeaderSize = $this->littleEndianShort($this->bytes, $off + 1 * 2);
             $chunkSize = $this->littleEndianWord($this->bytes, $off + 2 * 2);
-            if ($off + $chunkSize > $dataSize) {
-                break;
-            }           // not a chunk
+            if ($chunkHeaderSize < 8 || $chunkSize < $chunkHeaderSize || $off + $chunkSize > $dataSize) {
+                throw new ApkException('二进制 XML 数据块长度无效');
+            }
 
             switch ($chunkType) {
                 case self::RES_STRING_POOL_TYPE:
+                    if ($chunkHeaderSize < 28) {
+                        throw new ApkException('字符串池头部不完整');
+                    }
                     $numbStrings = $this->littleEndianWord($this->bytes, $off + 8);
+                    $this->stringCount = $numbStrings;
+                    $this->stringPoolEnd = $off + $chunkSize;
                     $flags = $this->littleEndianWord($this->bytes, $off + 8 * 2);
                     $this->isUTF8 = ($flags & self::UTF8_FLAG) != 0;
                     $sitOff = $off + $chunkHeaderSize;
-                    $stOff = $sitOff + $numbStrings * 4;
+                    $stOff = $off + $this->littleEndianWord($this->bytes, $off + 20);
+                    if ($numbStrings < 0 || $stOff < $sitOff + $numbStrings * 4 || $stOff > $off + $chunkSize) {
+                        throw new ApkException('字符串池偏移量无效');
+                    }
                     break;
                 case  self::RES_XML_RESOURCE_MAP_TYPE:
                     $resIdsOffset = $off + $chunkHeaderSize;
@@ -129,7 +156,6 @@ class XmlParser
                 case self::RES_XML_START_ELEMENT_TYPE:
                     // xml starts here.
                     break 2;
-                    break;
 
                 case self::RES_NULL_TYPE:
                     // read null header.
@@ -139,53 +165,82 @@ class XmlParser
             $off += $chunkSize;
         }
 
+        if (!isset($sitOff, $stOff) || $off >= $dataSize) {
+            throw new ApkException('缺少字符串池或根元素');
+        }
         $indentCount = 0;
-        $startTagLineNo = -2;
-
-        while ($off < count($this->bytes)) {
-            $currentTag = $this->littleEndianShort($this->bytes, $off); // begin
-            $lineNo = $this->littleEndianWord($this->bytes, $off + 2 * 4); // itemtype
-            $nameNsSi = $this->littleEndianWord($this->bytes, $off + 4 * 4); //headersize
-            $nameSi = $this->littleEndianWord($this->bytes, $off + 5 * 4); //itembodysize
+        while ($off < $dataSize) {
+            if ($off + 24 > $dataSize) {
+                throw new ApkException('二进制 XML 节点不完整');
+            }
+            $currentTag = $this->littleEndianShort($this->bytes, $off);
+            $nodeSize = $this->littleEndianWord($this->bytes, $off + 4);
+            if ($nodeSize < 24 || $off + $nodeSize > $dataSize) {
+                throw new ApkException('二进制 XML 节点长度无效');
+            }
+            $next = $off + $nodeSize;
+            $nameSi = $this->littleEndianWord($this->bytes, $off + 20);
 
             switch ($currentTag) {
                 case self::TAG_NULL:
-                    $off += 4;
                     break;
 
                 case self::TAG_START:
                     {
-                        $tagSix = $this->littleEndianWord($this->bytes, $off + 6 * 4);
-                        $numbAttrs = $this->littleEndianWord($this->bytes, $off + 7 * 4);
-                        $off += 9 * 4;
-                        $tagName = $this->compXmlString($this->bytes, $sitOff, $stOff, $nameSi);
-                        $startTagLineNo = $lineNo;
+                        if ($nodeSize < 36) {
+                            throw new ApkException('二进制 XML 起始标签不完整');
+                        }
+                        $attrStart = $this->littleEndianShort($this->bytes, $off + 24);
+                        $attrSize = $this->littleEndianShort($this->bytes, $off + 26);
+                        $numbAttrs = $this->littleEndianShort($this->bytes, $off + 28);
+                        if ($attrStart < 20 || $attrSize < 20 || $numbAttrs < 0
+                            || 16 + $attrStart + $numbAttrs * $attrSize > $nodeSize) {
+                            throw new ApkException('二进制 XML 属性区间无效');
+                        }
+                        $off += 16 + $attrStart;
+                        $tagName = $this->xmlName($this->compXmlString($this->bytes, $sitOff, $stOff, $nameSi));
                         $attr_string = "";
 
                         for ($ii = 0; $ii < $numbAttrs; $ii++) {
-                            $attrNameNsSi = $this->littleEndianWord($this->bytes, $off);
                             $attrNameSi = $this->littleEndianWord($this->bytes, $off + 1 * 4);
                             $attrValueSi = $this->littleEndianWord($this->bytes, $off + 2 * 4);
                             $attrFlags = $this->littleEndianWord($this->bytes, $off + 3 * 4);
                             $attrResId = $this->littleEndianWord($this->bytes, $off + 4 * 4);
-                            $off += 5 * 4;
+                            $off += $attrSize;
 
                             $attrName = $this->compXmlString($this->bytes, $sitOff, $stOff, $attrNameSi);
-                            $attrNameResID = $this->littleEndianWord($this->bytes, $resIdsOffset + ($attrNameSi * 4));
-                            if (empty($attrName)) {
+                            if ($attrName === '' && $attrNameSi < $resIdsCount) {
+                                $attrNameResID = $this->littleEndianWord($this->bytes, $resIdsOffset + ($attrNameSi * 4));
                                 $attrName = $this->getResourceNameFromID($attrNameResID);
                             }
 
-
-                            //-1 for 32bit PHP
-                            //maybe will be better "if (dechex($attrValueSi) != 'ffffffff') {" ?
-                            if (($attrValueSi != 0xffffffff) && ($attrValueSi != -1)) {
+                            // 编译后的字符串可以没有原文，此时值是字符串池下标。
+                            $type = ($attrFlags >> 24) & 0xff;
+                            if ($type === 0x01 && $indentCount === 0) {
+                                if ($tagName === 'manifest' && in_array($attrName, ['versionCode', 'package'], true)) {
+                                    throw new ApkException("清单属性 $attrName 不能是资源引用");
+                                }
+                                $this->rootReferences[$attrName] = '0x' . dechex($attrResId & 0xffffffff);
+                            }
+                            if ($type === 0x03) {
+                                $attrValue = $this->compXmlString($this->bytes, $sitOff, $stOff, $attrResId);
+                            } elseif ($type === 0x10 || $type === 0x11) {
+                                // Android 使用已编译的整数，原始文本可能带进制前缀。
+                                $attrValue = '0x' . dechex($attrResId & 0xffffffff);
+                            } elseif ($attrValueSi >= 0) {
                                 $attrValue = $this->compXmlString($this->bytes, $sitOff, $stOff, $attrValueSi);
                             } else {
-                                $attrValue = "0x" . dechex($attrResId);
+                                $attrValue = '0x' . dechex($attrResId);
                             }
 
-                            $attr_string .= " " . $attrName . "=\"" . htmlspecialchars($attrValue) . "\"";
+                            $attrName = $this->xmlName($attrName);
+                            if ($attrValue === null) {
+                                throw new ApkException('二进制 XML 属性无效');
+                            }
+                            $attr_string .= " " . $attrName . "=\"" . htmlspecialchars($attrValue, ENT_QUOTES | ENT_XML1, 'UTF-8') . "\"";
+                            if (strlen($attr_string) > 16 * 1024 * 1024) {
+                                throw new ApkException('解码后的 XML 属性超过 16 MiB');
+                            }
                         }
 
                         $this->appendXmlIndent($indentCount, "<" . $tagName . $attr_string . ">");
@@ -194,62 +249,23 @@ class XmlParser
                     break;
 
                 case self::TAG_END:
-                    {
-                        $indentCount--;
-                        $off += 6 * 4;
-                        $tagName = $this->compXmlString($this->bytes, $sitOff, $stOff, $nameSi);
-                        $this->appendXmlIndent($indentCount, "</" . $tagName . ">");
-                    }
+                    $indentCount--;
+                    $tagName = $this->xmlName($this->compXmlString($this->bytes, $sitOff, $stOff, $nameSi));
+                    $this->appendXmlIndent($indentCount, "</" . $tagName . ">");
                     break;
-
                 case self::TAG_DOC_START:
-                    {
-                        $off += 6 * 4;
-                        $this->nsNum++;
-                    }
-                    break;
                 case self::TAG_DOC_END:
-                    {
-                        if ($this->nsNum == 0) {
-                            $this->ready = true;
-                            break 2;
-                        }
-                        $this->nsNum--;
-                        $off += 6 * 4;
-                    }
-                    break;
-
                 case self::TAG_TEXT:
-                    {
-                        // The text tag appears to be used when Android references an id value that is not
-                        // a string literal
-                        // To skip it, read forward until finding the sentinal 0x00000000 after finding
-                        // the sentinal 0xffffffff
-
-                        $sentinal = -1;
-                        while ($off < count($this->bytes)) {
-                            $curr = $this->littleEndianWord($this->bytes, $off);
-
-                            $off += 4;
-                            if ($off > count($this->bytes)) {
-                                throw new \Exception("Sentinal not found before end of file");
-                            }
-                            if ($curr == $sentinal && $sentinal == -1) {
-                                $sentinal = 0;
-                            } else {
-                                if ($curr == $sentinal) {
-                                    break;
-                                }
-                            }
-                        }
-                    }
                     break;
-
                 default:
-                    throw new \Exception("Unrecognized tag code '" . dechex($currentTag) . "' at offset " . $off);
-                    break;
+                    throw new ApkException('无法识别 XML 节点 ' . dechex($currentTag));
             }
+            $off = $next;
         }
+        if ($indentCount !== 0) {
+            throw new ApkException('二进制 XML 标签未闭合');
+        }
+        $this->ready = true;
     }
 
     /**
@@ -274,6 +290,14 @@ class XmlParser
         return (($arr[$off + 3] << 24 & 0xff000000 | $arr[$off + 2] << 16 & 0xff0000 | $arr[$off + 1] << 8 & 0xff00 | $arr[$off] & 0xFF) << $signShifAmount) >> $signShifAmount;
     }
 
+    private function xmlName(?string $name): string
+    {
+        if ($name === null || !preg_match('/^[\pL_:][\pL\pN_.:-]*$/uD', $name)) {
+            throw new ApkException('无效的 XML 元素名或属性名');
+        }
+        return $name;
+    }
+
     /**
      * @param $xml
      * @param $sitOff
@@ -287,7 +311,14 @@ class XmlParser
             return null;
         }
 
+        if (($this->stringCount !== null && $str_index >= $this->stringCount)
+            || $sitOff + ($str_index + 1) * 4 > $stOff) {
+            throw new ApkException('字符串池下标越界');
+        }
         $strOff = $stOff + $this->littleEndianWord($xml, $sitOff + $str_index * 4);
+        if ($strOff < $stOff || $strOff + 2 > ($this->stringPoolEnd ?? count($xml))) {
+            throw new ApkException('字符串起始位置越界');
+        }
         return $this->isUTF8 ? $this->compXmlUTF8StringAt($xml, $strOff) : $this->compXmlUTF16StringAt($xml, $strOff);
     }
 
@@ -302,9 +333,16 @@ class XmlParser
         // We skip the utf16 length of the string
         $string_offset += ($val & 0x80) != 0 ? 2 : 1;
         // And we read only the utf-8 encoded length of the string
+        $limit = $this->stringPoolEnd ?? count($arr);
+        if ($string_offset >= $limit) {
+            throw new ApkException('UTF-8 字符串长度不完整');
+        }
         $val = $arr[$string_offset];
         $string_offset += 1;
         if (($val & 0x80) != 0) {
+            if ($string_offset >= $limit) {
+                throw new ApkException('UTF-8 字符串长度不完整');
+            }
             $low = ($arr[$string_offset] & 0xFF);
             $length = (($val & 0x7F) << 8) + $low;
             $string_offset += 1;
@@ -312,7 +350,10 @@ class XmlParser
             $length = $val;
         }
 
-        $strEnd = $string_offset + ($length);
+        $strEnd = $string_offset + $length;
+        if ($strEnd > ($this->stringPoolEnd ?? count($arr))) {
+            throw new ApkException('UTF-8 字符串不完整');
+        }
         $string = "";
         for ($i = $string_offset; $i < $strEnd; $i++) {
             $string .= chr($arr[$i]);
@@ -334,6 +375,9 @@ class XmlParser
 
         // We are dealing with Unicode strings, so each char is 2 bytes
         $strEnd = $string_offset + ($strlen * 2);
+        if ($strEnd > ($this->stringPoolEnd ?? count($arr))) {
+            throw new ApkException('UTF-16 字符串不完整');
+        }
         if (function_exists("mb_convert_encoding")) {
             for ($i = $string_offset; $i < $strEnd; $i++) {
                 $string .= chr($arr[$i]);
@@ -3278,6 +3322,9 @@ class XmlParser
      */
     public function appendXml($str)
     {
+        if (strlen($this->xml) + strlen($str) > 16 * 1024 * 1024) {
+            throw new ApkException('解码后的 XML 超过 16 MiB');
+        }
         $this->xml .= $str . "\r\n";
     }
 
@@ -3302,7 +3349,7 @@ class XmlParser
             $prev = libxml_use_internal_errors(true);
             try {
                 $xml = $this->getXmlString();
-                $this->xmlObject = simplexml_load_string($xml, $className);
+                $this->xmlObject = simplexml_load_string($xml, $className, LIBXML_NONET);
                 if ($this->xmlObject === false) {
                     throw new XmlParserException($xml);
                 }

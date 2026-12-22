@@ -113,15 +113,34 @@ class Archive extends \ZipArchive
      */
     public function getManifestStream(): Stream
     {
-        return new Stream($this->getStream('AndroidManifest.xml'));
+        $stat = $this->statName('AndroidManifest.xml');
+        if ($stat === false || $stat['size'] === 0 || $stat['size'] > 2 * 1024 * 1024) {
+            throw new ApkException('AndroidManifest.xml 缺失、为空或超过 2 MiB');
+        }
+        $stream = $this->getStream('AndroidManifest.xml');
+        if ($stream === false) {
+            throw new ApkException('无法读取 AndroidManifest.xml');
+        }
+        return new Stream($stream);
     }
 
     /**
      * @return SeekableStream
      */
-    public function getResourcesStream(): SeekableStream
+    public function getResourcesStream(?int $maxSize = null): SeekableStream
     {
-        return new SeekableStream($this->getStream('resources.arsc'));
+        $stat = $this->statName('resources.arsc');
+        if ($stat === false || $stat['size'] < 12) {
+            throw new ApkException('resources.arsc 缺失或不完整');
+        }
+        if ($maxSize !== null && $stat['size'] > $maxSize) {
+            throw new ApkException('resources.arsc 超过大小限制');
+        }
+        $stream = $this->getStream('resources.arsc');
+        if ($stream === false) {
+            throw new ApkException('无法读取 resources.arsc');
+        }
+        return new SeekableStream($stream);
     }
 
     /**

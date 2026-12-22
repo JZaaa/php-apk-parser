@@ -2,6 +2,8 @@
 
 namespace ApkParser;
 
+use ApkParser\Exceptions\ApkException;
+
 /**
  * This file is part of the Apk Parser package.
  *
@@ -99,11 +101,11 @@ class Manifest extends Xml
         if ($this->attrs === null) {
             $xmlObj = $this->getXmlObject();
             $vars = get_object_vars($xmlObj->attributes());
-            $this->attrs = $vars['@attributes'];
+            $this->attrs = $vars['@attributes'] ?? [];
         }
 
         if (!isset($this->attrs[$attributeName])) {
-            throw new \Exception("Attribute not found : " . $attributeName);
+            throw new ApkException("缺少 AndroidManifest.xml 属性 " . $attributeName);
         }
 
         return $this->attrs[$attributeName];
@@ -119,14 +121,41 @@ class Manifest extends Xml
         return $this->getAttribute('versionName');
     }
 
+    public function getVersionNameResourceId(): ?string
+    {
+        return $this->xmlParser->getRootAttributeReference('versionName');
+    }
+
     /**
      * Application Version Code
-     * @return mixed
+     * @return int
      * @throws \Exception
      */
     public function getVersionCode()
     {
-        return hexdec($this->getAttribute('versionCode'));
+        $code = self::parseInteger($this->getAttribute('versionCode'), 'versionCode');
+        if (isset($this->attrs['versionCodeMajor'])
+            && self::parseInteger($this->attrs['versionCodeMajor'], 'versionCodeMajor') !== 0) {
+            throw new ApkException('不支持带非零 versionCodeMajor 的长版本码');
+        }
+        return $code;
+    }
+
+    /** 清单中的数字可能保留十进制原文，也可能由二进制 XML 解码为 0x 前缀。 */
+    private static function parseInteger(string $value, string $name): int
+    {
+        if (preg_match('/^0x[0-9a-f]{1,8}$/iD', $value)) {
+            $number = hexdec($value);
+        } elseif (preg_match('/^[0-9]{1,10}$/D', $value)) {
+            $number = (float) $value;
+        } else {
+            throw new ApkException("无效的清单数值 $name");
+        }
+
+        if ($number > 0x7fffffff) {
+            throw new ApkException("清单数值 $name 超出 Android 整数范围");
+        }
+        return (int) $number;
     }
 
     /**
@@ -211,57 +240,35 @@ class Manifest extends Xml
         return array_key_exists($name, $this->meta) ? $this->meta[$name] : null;
     }
 
-    /**
-     * More Information About The minimum API Level required for the application to run.
-     * @return AndroidPlatform
-     * @throws \Exception
-     */
     public function getMinSdk()
     {
-        return new AndroidPlatform($this->getMinSdkLevel());
+        $level = $this->getMinSdkLevel();
+        return $level === null ? null : new AndroidPlatform($level);
     }
 
-    /**
-     * The minimum API Level required for the application to run.
-     * @return int
-     * @throws Exceptions\XmlParserException
-     */
     public function getMinSdkLevel()
     {
-        $xmlObj = $this->getXmlObject();
-        $usesSdk = get_object_vars($xmlObj->{'uses-sdk'});
-        if (isset($usesSdk['@attributes']) && isset($usesSdk['@attributes']['minSdkVersion'])) {
-            return hexdec($usesSdk['@attributes']['minSdkVersion']);
-        }
-        return null;
+        return $this->sdkLevel('minSdkVersion');
     }
 
-    /**
-     * More Information About The target API Level required for the application to run.
-     * @return AndroidPlatform
-     * @throws \Exception
-     */
     public function getTargetSdk()
     {
-        if ($this->getTargetSdkLevel()) {
-            return new AndroidPlatform($this->getTargetSdkLevel());
-        }
-        return null;
+        $level = $this->getTargetSdkLevel();
+        return $level === null ? null : new AndroidPlatform($level);
     }
 
-    /**
-     * The target API Level required for the application to run.
-     * @return float|int
-     * @throws Exceptions\XmlParserException
-     */
     public function getTargetSdkLevel()
     {
-        $xmlObj = $this->getXmlObject();
-        $usesSdk = get_object_vars($xmlObj->{'uses-sdk'});
-        if (isset($usesSdk['@attributes']) && isset($usesSdk['@attributes']['targetSdkVersion'])) {
-            return hexdec($usesSdk['@attributes']['targetSdkVersion']);
+        return $this->sdkLevel('targetSdkVersion');
+    }
+
+    private function sdkLevel(string $name): ?int
+    {
+        $xml = $this->getXmlObject();
+        if (!isset($xml->{'uses-sdk'}[$name])) {
+            return null;
         }
-        return null;
+        return self::parseInteger((string) $xml->{'uses-sdk'}[$name], $name);
     }
 
     /**

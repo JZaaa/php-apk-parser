@@ -114,11 +114,11 @@ class AndroidPlatform
 
     public function __construct($apiLevel)
     {
-        if (!isset(self::$platforms[$apiLevel])) {
-            throw new \Exception("Unknown Api Level: " . $apiLevel);
+        if (filter_var($apiLevel, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]) === false) {
+            throw new \InvalidArgumentException('无效的 Android API 级别');
         }
 
-        $this->setLevel($apiLevel);
+        $this->setLevel((int) $apiLevel);
     }
 
     public static function fromVersion($v)
@@ -134,6 +134,14 @@ class AndroidPlatform
 
     public function __get($var)
     {
+        if (!isset(self::$platforms[$this->level])) {
+            return match ($var) {
+                'platform' => 'Android API ' . $this->level,
+                'versions' => [],
+                default => null,
+            };
+        }
+
         switch ($var) {
             case 'platform':
                 return 'Android ' . implode(',', self::$platforms[$this->level]['versions']);

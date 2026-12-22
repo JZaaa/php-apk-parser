@@ -22,6 +22,9 @@ class ResourcesParser
     // The 'data' holds an index into the containing resource table's global value string pool.
     public const TYPE_STRING = 0x03;
     public const FLAG_COMPLEX = 0x0001;
+    private const FLAG_COMPACT = 0x0008;
+    private const TYPE_FLAG_SPARSE = 0x01;
+    private const TYPE_FLAG_OFFSET16 = 0x02;
 
     /**
      * @var SeekableStream
@@ -35,14 +38,16 @@ class ResourcesParser
     private $packageId = 0;
     private $resources = array();
     private $resourcesByName = array();
+    private ?int $onlyStringId = null;
 
     /**
      * @param SeekableStream $stream
      * @throws \Exception
      */
-    public function __construct(SeekableStream $stream)
+    public function __construct(SeekableStream $stream, ?int $onlyStringId = null)
     {
         $this->stream = $stream;
+        $this->onlyStringId = $onlyStringId;
         $this->decompress();
     }
 
@@ -70,6 +75,9 @@ class ResourcesParser
             $chunkType = $this->stream->readInt16LE();
             $this->stream->readInt16LE(); // headerSize
             $chunkSize = $this->stream->readInt32LE();
+            if ($chunkSize < 8 || $chunkSize > $size - $pos) {
+                throw new \RuntimeException('资源表数据块长度无效');
+            }
             if ($chunkType == self::RES_STRING_POOL_TYPE) {
                 // Only the first string pool is processed.
                 if ($realStringsCount == 0) {
@@ -115,14 +123,24 @@ class ResourcesParser
         $stringsStart = $data->readInt32LE();
         $data->readInt32LE(); // stylesStart
 
+        if ($stringsCount < 0 || $stringsStart < 28 + $stringsCount * 4 || $stringsStart > $data->size()) {
+            throw new \RuntimeException('资源字符串池偏移量无效');
+        }
+        if ($this->onlyStringId !== null && $stringsCount > 200000) {
+            throw new \RuntimeException('版本资源字符串池条目过多');
+        }
         $offsets = array();
         for ($i = 0; $i < $stringsCount; $i++) {
             $offsets[$i] = $data->readInt32LE();
         }
         $isUtf8 = ($flags & 256) != 0;
 
+        $decodedBytes = 0;
         $strings = array();
         for ($i = 0; $i < $stringsCount; $i++) {
+            if ($offsets[$i] < 0) {
+                throw new \RuntimeException('资源字符串偏移量无效');
+            }
             $data->seek($stringsStart + $offsets[$i]);
             if ($isUtf8) {
                 $this->readStringPoolLength8($data); // utf16 length prefix, not required for value extraction.
@@ -134,6 +152,10 @@ class ResourcesParser
                 $raw = $charLength > 0 ? $data->read($charLength * 2) : '';
                 $data->readInt16LE(); // Null terminator.
                 $strings[$i] = $charLength > 0 ? mb_convert_encoding($raw, 'UTF-8', 'UTF-16LE') : '';
+            }
+            $decodedBytes += strlen($strings[$i]);
+            if ($decodedBytes > 2 * $data->size()) {
+                throw new \RuntimeException('资源字符串池解码后过大');
             }
         }
         return $strings;
@@ -179,6 +201,9 @@ class ResourcesParser
         $data->readInt32LE(); // size
 
         $this->packageId = $data->readInt32LE();
+        if ($this->onlyStringId !== null && $this->packageId !== ($this->onlyStringId >> 24)) {
+            return;
+        }
         $packageName = $data->read(256);
         // echo 'Package name: ', $packageName, PHP_EOL;
 
@@ -212,7 +237,10 @@ class ResourcesParser
             $chunkType = $data->readInt16LE();
             $data->readInt16LE(); // headerSize
             $chunkSize = $data->readInt32LE();
-            if ($chunkType == self::RES_TABLE_TYPE_SPEC_TYPE) {
+            if ($chunkSize < 8 || $chunkSize > $data->size() - $pos) {
+                throw new \RuntimeException('资源包数据块长度无效');
+            }
+            if ($chunkType == self::RES_TABLE_TYPE_SPEC_TYPE && $this->onlyStringId === null) {
                 $data->seek($pos);
                 $this->processTypeSpec($data->copyBytes($chunkSize));
             } else {
@@ -259,41 +287,60 @@ class ResourcesParser
         $headerSize = $data->readInt16LE();
         $data->readInt32LE(); // size
         $id = $data->readByte();
-        $data->readByte(); // res0
+        $flags = $data->readByte();
         $data->readInt16LE(); // res1
         $entriesCount = $data->readInt32LE();
         $entriesStart = $data->readInt32LE();
-        $config_size = $data->readInt32LE(); // config_size
 
-        if ($headerSize + $entriesCount * 4 != $entriesStart) {
-            throw new \Exception('HeaderSize, entriesCount and entriesStart are not valid.');
-        }
-
-        // Skip the header data
-        $data->seek($headerSize - $config_size);
-        // Process config data TODO 未完成
-        $config = $this->processConfig($data->copyBytes($config_size));
-
-        // Skip the config data
-        // $data->seek($headerSize);
-
-        // Start to get entry indices
-        $entryIndices = array();
-        for ($i = 0; $i < $entriesCount; ++$i) {
-            $entryIndices[$i] = $data->readInt32LE();
-        }
-
-        // Get entries
-        for ($i = 0; $i < $entriesCount; ++$i) {
-            if ($entryIndices[$i] == -1) {
-                continue;
+        if ($this->onlyStringId !== null) {
+            if ($id !== (($this->onlyStringId >> 16) & 0xff)) {
+                return;
             }
+            if (($this->typeStringPool[$id - 1] ?? null) !== 'string') {
+                throw new \RuntimeException('versionName 必须引用字符串资源');
+            }
+        }
 
-            $resourceId = ($this->packageId << 24) | ($id << 16) | $i;
+        // AAPT2 可用稀疏索引或 16 位偏移。两种格式都以 4 字节为偏移单位。
+        $sparse = ($flags & self::TYPE_FLAG_SPARSE) !== 0;
+        $short = ($flags & self::TYPE_FLAG_OFFSET16) !== 0;
+        $indexBytes = $entriesCount * ($short ? 2 : 4);
+        if (($sparse && $short) || $entriesCount < 0 || $entriesCount > 65536 || $headerSize < 24
+            || $entriesStart > $data->size() || $headerSize + (($indexBytes + 3) & ~3) !== $entriesStart) {
+            throw new \RuntimeException('资源条目索引区间无效');
+        }
 
-            $data->readInt16LE(); // entry_size
+        $data->seek($headerSize);
+        $entryIndices = [];
+        for ($i = 0; $i < $entriesCount; ++$i) {
+            $index = $sparse ? ($data->readInt16LE() & 0xffff) : $i;
+            if ($short || $sparse) {
+                $offset = $data->readInt16LE() & 0xffff;
+                if ($short && $offset === 0xffff) {
+                    continue;
+                }
+                $offset *= 4;
+            } else {
+                $offset = $data->readInt32LE();
+                if ($offset === -1) {
+                    continue;
+                }
+            }
+            if ($offset < 0 || $entriesStart + $offset + 8 > $data->size()) {
+                throw new \RuntimeException('资源条目偏移量无效');
+            }
+            if ($this->onlyStringId === null || $index === ($this->onlyStringId & 0xffff)) {
+                $entryIndices[$index] = $offset;
+            }
+        }
+
+        foreach ($entryIndices as $index => $offset) {
+            $data->seek($entriesStart + $offset);
+            $resourceId = ($this->packageId << 24) | ($id << 16) | $index;
+            $sizeOrKey = $data->readInt16LE() & 0xffff;
             $entryFlag = $data->readInt16LE();
-            $entryKey = $data->readInt32LE();
+            $compact = ($entryFlag & self::FLAG_COMPACT) !== 0;
+            $entryKey = $compact ? $sizeOrKey : $data->readInt32LE();
 
             $resourceIdString = '0x' . dechex($resourceId);
             $entryKeyString = array_key_exists($entryKey, $this->keyStringPool)
@@ -310,15 +357,20 @@ class ResourcesParser
 
             // Get the value (simple) or map (complex)
             if (($entryFlag & self::FLAG_COMPLEX) == 0) {
-                // echo ', simple value type';
-                // Simple case
-                $data->readInt16LE(); // value_size
-                $data->readByte(); // value_res0
-                $valueDataType = $data->readByte();
+                if ($compact) {
+                    $valueDataType = ($entryFlag >> 8) & 0xff;
+                } else {
+                    $data->readInt16LE(); // value_size
+                    $data->readByte(); // value_res0
+                    $valueDataType = $data->readByte();
+                }
                 $valueData = $data->readInt32LE();
 
+                if ($this->onlyStringId !== null && $valueDataType !== self::TYPE_STRING) {
+                    throw new \RuntimeException('无法直接读取版本字符串');
+                }
                 if ($valueDataType == self::TYPE_STRING) {
-                    $value = $this->valueStringPool[$valueData];
+                    $value = $this->valueStringPool[$valueData] ?? throw new \RuntimeException('资源字符串下标越界');
                     $this->putResource($resourceIdString, $value);
                 // echo ', data: ' . $value;
                 } else {

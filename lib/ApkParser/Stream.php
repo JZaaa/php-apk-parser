@@ -51,12 +51,17 @@ class Stream
      */
     public function getByteArray($count = null)
     {
-        $bytes = array();
-
-        while (!$this->feof() && ($count === null || count($bytes) < $count)) {
-            $bytes[] = $this->readByte();
+        $data = stream_get_contents($this->stream, $count ?? -1);
+        if ($data === false) {
+            throw new \RuntimeException('读取二进制流失败');
         }
 
+        // 分块展开，避免同时保留两份完整的 PHP 字节数组。
+        $bytes = [];
+        $size = strlen($data);
+        for ($offset = 0; $offset < $size; $offset += 16384) {
+            array_push($bytes, ...unpack('C*', substr($data, $offset, 16384)));
+        }
         return $bytes;
     }
 
@@ -74,7 +79,12 @@ class Stream
      */
     public function readByte()
     {
-        return ord($this->read());
+        $byte = $this->read();
+        if ($byte === false || $byte === '') {
+            throw new \UnexpectedValueException('读取字节时意外到达流末尾');
+        }
+
+        return ord($byte);
     }
 
     /**

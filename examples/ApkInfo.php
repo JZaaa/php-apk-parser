@@ -9,8 +9,8 @@
  * file that was distributed with this source code.
  */
 
-include 'autoload.php';
-$apk = new \ApkParser\Parser('EBHS.apk');
+require __DIR__ . '/autoload.php';
+$apk = new \ApkParser\Parser(__DIR__ . '/EBHS.apk');
 
 $manifest = $apk->getManifest();
 $permissions = $manifest->getPermissions();
@@ -19,9 +19,9 @@ echo '<pre>';
 echo "Package Name      : " . $manifest->getPackageName() . "" . PHP_EOL;
 echo "Version           : " . $manifest->getVersionName() . " (" . $manifest->getVersionCode() . ")" . PHP_EOL;
 echo "Min Sdk Level     : " . $manifest->getMinSdkLevel() . "" . PHP_EOL;
-echo "Min Sdk Platform  : " . $manifest->getMinSdk()->platform . "" . PHP_EOL;
+echo "Min Sdk Platform  : " . $manifest->getMinSdk()?->platform . "" . PHP_EOL;
 echo "Target Sdk Level     : " . $manifest->getTargetSdkLevel() . "" . PHP_EOL;
-echo "Target Sdk Platform  : " . $manifest->getTargetSdk()->platform . "" . PHP_EOL;
+echo "Target Sdk Platform  : " . $manifest->getTargetSdk()?->platform . "" . PHP_EOL;
 echo PHP_EOL;
 echo "------------- Permssions List -------------" . PHP_EOL;
 
@@ -61,8 +61,4 @@ foreach ($apk->getManifest()->getApplication()->activities as $activity) {
     echo $activity->name . ($activity->isLauncher ? ' (Launcher)' : null) . PHP_EOL;
 }
 
-echo PHP_EOL;
-echo "------------- All Classes List -------------" . PHP_EOL;
-foreach ($apk->getClasses() as $className) {
-    echo $className . PHP_EOL;
-}
+// 需要单独配置 Java 的 DEX 类列表见 ApkClasses.php。

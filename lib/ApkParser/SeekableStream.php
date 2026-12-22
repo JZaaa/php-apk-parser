@@ -52,6 +52,9 @@ class SeekableStream
 
         while (!\feof($stream)) {
             $buf = \fread($stream, 128);
+            if ($buf === false || ($buf === '' && !feof($stream))) {
+                throw new \RuntimeException('无法读取资源流');
+            }
             $bufSize = \strlen($buf);
             $size += $bufSize;
 
@@ -80,7 +83,9 @@ class SeekableStream
 
     public function seek($offset)
     {
-        fseek($this->stream, $offset);
+        if ($offset < 0 || $offset > $this->size || fseek($this->stream, $offset) !== 0) {
+            throw new \RuntimeException('资源流偏移量越界');
+        }
     }
 
     public function backSeek($offset)
@@ -141,6 +146,9 @@ class SeekableStream
             return '';
         }
 
+        if ($length > $this->size - $this->position()) {
+            throw new \RuntimeException('资源流剩余长度不足');
+        }
         $bytes = fread($this->stream, $length);
         if (false === $bytes || strlen($bytes) != $length) {
             throw new \RuntimeException('Failed to read ' . $length . ' bytes');

@@ -4,6 +4,19 @@ use ApkParser\Stream;
 
 class StreamTest extends \PHPUnit\Framework\TestCase
 {
+    public function testReadsExactByteCountAndDetectsEnd(): void
+    {
+        $handle = fopen('php://memory', 'w+');
+        fwrite($handle, "\x00\xff\x01");
+        rewind($handle);
+        $stream = new Stream($handle);
+        $this->assertSame([0, 255], $stream->getByteArray(2));
+        $this->assertSame([1], $stream->getByteArray());
+        $this->assertSame([], $stream->getByteArray());
+        $this->expectException(\UnexpectedValueException::class);
+        $stream->readByte();
+    }
+
     public function testSaveToFilePathWritesAllBytes()
     {
         $sourceResource = fopen('php://memory', 'w+');

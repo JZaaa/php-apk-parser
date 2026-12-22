@@ -15,6 +15,12 @@ jobs:
             dependency-version: highest
           - php-version: '8.2'
             dependency-version: highest
+          - php-version: '8.3'
+            dependency-version: highest
+          - php-version: '8.4'
+            dependency-version: highest
+          - php-version: '8.5'
+            dependency-version: highest
           - php-version: '8.2'
             dependency-version: lowest
 

@@ -1,5 +1,5 @@
 {
-  "name": "tufanbarisyildirim/php-apk-parser",
+  "name": "jzaaa/php-apk-parser",
   "type": "library",
   "description": "Read basic info about an application from .apk file.",
   "keywords": [
@@ -7,7 +7,7 @@
     "parser",
     "android"
   ],
-  "homepage": "https://github.com/tufanbarisyildirim/php-apk-parser",
+  "homepage": "https://github.com/JZaaa/php-apk-parser",
   "license": "MIT",
   "authors": [
     {
@@ -29,12 +29,12 @@
     "phpunit/phpunit": "^9.6",
     "friendsofphp/php-cs-fixer": "^3.1"
   },
-  "repositories": [
-    {
-      "type": "vcs",
-      "url": "https://github.com/tufanbarisyildirim/php-apk-parser.git"
-    }
-  ],
+  "archive": {
+    "exclude": [
+      "/lib/ApkParser/Dex", "/test", "/examples", "/vendor", "/composer.lock",
+      "/.github", "/docker", "/todo", "/phpunit.xml", "/Makefile", "/.phpunit.result.cache", "/.php-cs-fixer.cache"
+    ]
+  },
   "autoload": {
     "psr-4": {
       "ApkParser\\": "lib/ApkParser/"

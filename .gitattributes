@@ -1,0 +1,8 @@
+/lib/ApkParser/Dex export-ignore
+/test export-ignore
+/examples export-ignore
+/.github export-ignore
+/docker export-ignore
+/todo export-ignore
+/phpunit.xml export-ignore
+/Makefile export-ignore

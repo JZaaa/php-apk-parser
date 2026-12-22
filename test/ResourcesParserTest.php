@@ -6,6 +6,32 @@ use ApkParser\Archive;
 
 class ResourcesParserTest extends \PHPUnit\Framework\TestCase
 {
+    /** @dataProvider modernResourceLayouts */
+    public function testModernResourceLayout(int $flags, string $indices, int $index): void
+    {
+        $fixture = [
+            'type_id' => 1, 'package_id' => 127, 'type_name' => 'string', 'key_name' => 'version',
+            'value_strings' => ['old', '2.0'],
+            'entries' => [[
+                'value_index' => 1, 'language' => 'en', 'country' => 'US',
+                'flags' => $flags, 'indices' => $indices,
+            ]],
+        ];
+        $stream = fopen('php://memory', 'w+');
+        fwrite($stream, $this->buildResourceTableChunkFromFixture($fixture));
+        $id = 0x7f010000 | $index;
+        $parser = new ResourcesParser(new SeekableStream($stream), $id);
+        $this->assertSame(['2.0'], $parser->getResources('0x' . dechex($id)));
+    }
+
+    public function modernResourceLayouts(): array
+    {
+        return [
+            'sparse' => [1, pack('vv', 7, 0), 7],
+            'offset16 with padding' => [2, pack('vv', 1, 0), 0],
+        ];
+    }
+
     public function testProcessConfigParsesDpDimensionsAsInt16()
     {
         $configBytes = pack('V', 48) .                  // size
@@ -28,7 +54,9 @@ class ResourcesParserTest extends \PHPUnit\Framework\TestCase
         $parserRef = new \ReflectionClass(ResourcesParser::class);
         $parser = $parserRef->newInstanceWithoutConstructor();
         $method = $parserRef->getMethod('processConfig');
-        $method->setAccessible(true);
+        if (PHP_VERSION_ID < 80100) {
+            $method->setAccessible(true);
+        }
 
         $config = $method->invoke($parser, $stream);
 
@@ -135,7 +163,9 @@ class ResourcesParserTest extends \PHPUnit\Framework\TestCase
             $parserRef = new \ReflectionClass(ResourcesParser::class);
             $parser = $parserRef->newInstanceWithoutConstructor();
             $refMethod = $parserRef->getMethod($method);
-            $refMethod->setAccessible(true);
+            if (PHP_VERSION_ID < 80100) {
+                $refMethod->setAccessible(true);
+            }
 
             return $refMethod->invoke($parser, $stream);
         } finally {
@@ -185,7 +215,9 @@ class ResourcesParserTest extends \PHPUnit\Framework\TestCase
                 (int)$fixture['type_id'],
                 (int)$entry['value_index'],
                 $entry['language'],
-                $entry['country']
+                $entry['country'],
+                $entry['flags'] ?? 0,
+                $entry['indices'] ?? null
             );
         }
 
@@ -251,7 +283,7 @@ class ResourcesParserTest extends \PHPUnit\Framework\TestCase
      * @param string $country
      * @return string
      */
-    private function buildTypeChunk($typeId, $valueIndex, $language, $country)
+    private function buildTypeChunk($typeId, $valueIndex, $language, $country, $flags = 0, $indices = null)
     {
         $entriesCount = 1;
         $config = $this->buildTypeConfig($language, $country);
@@ -267,19 +299,23 @@ class ResourcesParserTest extends \PHPUnit\Framework\TestCase
             pack('C', ResourcesParser::TYPE_STRING) .
             pack('V', $valueIndex);
 
+        if ($indices !== null) {
+            // 紧凑条目把类型放在标志高位，键索引放在首个 16 位字段。
+            $entryData = ($flags === 2 ? pack('V', 0) : '') . pack('vvV', 0, 0x0308, $valueIndex);
+        }
         $chunkSize = $entriesStart + strlen($entryData);
 
         return pack('v', ResourcesParser::RES_TABLE_TYPE_TYPE) .
             pack('v', $headerSize) .
             pack('V', $chunkSize) .
             pack('C', $typeId) .
-            pack('C', 0) .
+            pack('C', $flags) .
             pack('v', 0) .
             pack('V', $entriesCount) .
             pack('V', $entriesStart) .
             pack('V', $configSize) .
             $config .
-            pack('V', 0) .
+            ($indices ?? pack('V', 0)) .
             $entryData;
     }
 

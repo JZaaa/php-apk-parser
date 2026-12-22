@@ -51,6 +51,42 @@ class Parser
     }
 
     /**
+     * 读取发布所需的基础信息。只有版本名引用资源时才需要加载资源表。
+     * @return array{packageName:string,versionName:string,versionCode:int}
+     */
+    public function getPackageInfo(): array
+    {
+        $package = $this->manifest->getPackageName();
+        $name = $this->manifest->getVersionName();
+        $code = $this->manifest->getVersionCode();
+        if ($this->manifest->getXmlObject()->getName() !== 'manifest' || $code < 1) {
+            throw new ApkException('无效的清单根节点或版本码');
+        }
+
+        $key = $this->manifest->getVersionNameResourceId();
+        if ($key !== null) {
+            try {
+                $resources = $this->resources ?? new ResourcesParser(
+                    $this->apk->getResourcesStream(8 * 1024 * 1024),
+                    (int) hexdec($key)
+                );
+            } catch (\Exception $e) {
+                throw new ApkException('无法读取 versionName 资源表，' . $e->getMessage(), 0, $e);
+            }
+            $values = array_unique($resources->getResources($key) ?: []);
+            if (count($values) !== 1 || !is_string(reset($values))) {
+                throw new ApkException('无法唯一确定 versionName 对应的字符串资源');
+            }
+            $name = reset($values);
+        }
+        if (trim($package) === '' || trim($name) === '') {
+            throw new ApkException('包名和版本号不能为空');
+        }
+
+        return ['packageName' => $package, 'versionName' => $name, 'versionCode' => $code];
+    }
+
+    /**
      * Get the apk. Zip handler.
      * - Extract all(or sp. entries) files,
      * - add file,
@@ -183,7 +219,8 @@ class Parser
             1 => array('pipe', 'w'),
             2 => array('pipe', 'w'),
         );
-        $process = proc_open($command, $descriptorSpec, $pipes);
+        // Windows 找不到可执行文件时，proc_open 会先发出警告再返回 false。
+        $process = @proc_open($command, $descriptorSpec, $pipes);
         if (!is_resource($process)) {
             throw new ApkException('Unable to start process');
         }

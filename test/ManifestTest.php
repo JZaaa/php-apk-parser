@@ -87,6 +87,50 @@ class ManifestTest extends \PHPUnit\Framework\TestCase
         $this->assertNotNull($permissions['INTERNET']['description']);
     }
 
+    public function testDecimalAndHexVersionCodesAgree(): void
+    {
+        foreach (['10000', '0x2710'] as $value) {
+            $manifest = $this->createManifestFromXmlString('<manifest versionCode="' . $value . '"/>');
+            $this->assertSame(10000, $manifest->getVersionCode());
+        }
+    }
+
+    /** @dataProvider invalidCodes */
+    public function testInvalidVersionCode(string $attrs): void
+    {
+        $manifest = $this->createManifestFromXmlString('<manifest ' . $attrs . '/>');
+        $this->expectException(\ApkParser\Exceptions\ApkException::class);
+        $manifest->getVersionCode();
+    }
+
+    public function invalidCodes(): array
+    {
+        return [
+            [''], ['versionCode="1.2"'], ['versionCode="0xffffffff"'], ['versionCode="2147483648"'],
+            ['versionCode="100" versionCodeMajor="1"'],
+        ];
+    }
+
+    public function testKnownAndFutureSdk(): void
+    {
+        $manifest = $this->createManifestFromXmlString(
+            '<manifest><uses-sdk minSdkVersion="0x24" targetSdkVersion="99"/></manifest>'
+        );
+        $this->assertSame(36, $manifest->getMinSdkLevel());
+        $this->assertSame('Android 16.0', $manifest->getMinSdk()->platform);
+        $this->assertSame(99, $manifest->getTargetSdk()->getLevel());
+        $this->assertSame('Android API 99', $manifest->getTargetSdk()->platform);
+        $this->assertSame([], $manifest->getTargetSdk()->versions);
+        $this->assertNull($manifest->getTargetSdk()->url);
+    }
+
+    public function testAbsentSdk(): void
+    {
+        $manifest = $this->createManifestFromXmlString('<manifest/>');
+        $this->assertNull($manifest->getMinSdk());
+        $this->assertNull($manifest->getTargetSdk());
+    }
+
     /**
      * @param string $file
      * @return \ApkParser\Manifest
